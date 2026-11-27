@@ -11,6 +11,11 @@ the settings store revision (one indexed single-row read); when it moved, it
 reloads its settings and rebuilds the default handlers (token bucket
 included), so a change saved in the UI applies from the next job on.
 Injected ``handlers`` are never rebuilt.
+
+Job time limit: a job may hold the worker for at most ``max_job_seconds``.
+One that outlives it is cancelled, settled as a transient failure (retried
+while attempts remain) and the worker asks to exit, because only a new
+process clears a thread the job may have left stuck.
 """
 
 from __future__ import annotations
@@ -72,6 +77,14 @@ ResearchRunner = Callable[..., Awaitable[ResearchChainResult]]
 
 IFIND_RESEARCH_KIND = "ifind_research"
 MAX_LOOP_BACKOFF_SECONDS = 60.0
+# A job's own heartbeat keeps its claim fresh, and the worker runs one job at
+# a time, so a job that never returns holds everything queued behind it
+# (2026-11-14: nothing was claimed for 8 days while the container stayed
+# healthy). The longest collection seen in production took 88 minutes; the
+# default leaves four times that.
+DEFAULT_MAX_JOB_SECONDS = 6 * 60 * 60.0
+# Time for a cancelled job's ``finally`` blocks before it is abandoned.
+CANCEL_GRACE_SECONDS = 30.0
 # Agent jobs enqueue collectors, reviews and discovery. Those followers are
 # the reason the next poll runs maintenance immediately. Snapshot and other
 # collection kinds do not: resetting the timer on every backfill shard made
@@ -82,6 +95,26 @@ _MAINTENANCE_RESET_KINDS = frozenset(
 # Review seats run on the agent worker (they are LLM calls with an interactive
 # cost profile) but enqueue no follower jobs, so they do not reset maintenance.
 _AGENT_WORKER_EXTRA_KINDS = frozenset({"review_seat", "simulation_decide", "simulation_review"})
+
+
+class JobWallClockExceededError(TimeoutError):
+    """A job ran past the worker's time limit and was cancelled.
+
+    A ``TimeoutError`` so the shared retry policy treats the attempt as
+    transient.
+    """
+
+    def __init__(self, *, seconds: float) -> None:
+        super().__init__(f"job exceeded the {seconds:g}s limit and was cancelled")
+        self.seconds = seconds
+
+
+class WorkerRestartError(RuntimeError):
+    """A job passed the time limit; the worker should exit for a clean process."""
+
+    def __init__(self, run_id: int) -> None:
+        super().__init__(f"job {run_id} exceeded the time limit")
+        self.run_id = run_id
 
 
 async def wake_supplemental_updates(session: AsyncSession, *, settings: Settings) -> bool:
@@ -373,6 +406,7 @@ class ResearchWorker:
         retry_base_delay_seconds: float = 5.0,
         heartbeat_interval_seconds: float = 30.0,
         maintenance_interval_seconds: float = 30.0,
+        max_job_seconds: float = DEFAULT_MAX_JOB_SECONDS,
         handlers: Sequence[JobHandler] | None = None,
         kinds: Collection[str] | None = None,
         settings_revision: int | None = None,
@@ -386,6 +420,9 @@ class ResearchWorker:
         self.retry_base_delay_seconds = retry_base_delay_seconds
         self.heartbeat_interval_seconds = heartbeat_interval_seconds
         self.maintenance_interval_seconds = maintenance_interval_seconds
+        self.max_job_seconds = max_job_seconds
+        # The run that passed the time limit; :func:`run_worker` exits on it.
+        self.overdue_run_id: int | None = None
         # A reload overlays the stored runtime layer onto these settings
         # (every runtime field is replaced, so they may be loaded ones).
         self._base_settings = settings
@@ -571,14 +608,22 @@ class ResearchWorker:
 
         If the heartbeat discovers the lease was lost (stale recovery handed the
         run to another worker), ``work`` is cancelled and LeaseLostError is
-        raised so this worker stops without touching the run.
+        raised so this worker stops without touching the run. Work still
+        running after :attr:`max_job_seconds` is cancelled too and
+        :class:`JobWallClockExceededError` is raised for the caller to settle.
         """
 
         work_task: asyncio.Task[T] = asyncio.create_task(_as_coroutine(work))
         heartbeat_task = asyncio.create_task(self._heartbeat_loop(lease, work_task))
         try:
-            return await work_task
+            await asyncio.wait({work_task}, timeout=self.max_job_seconds)
+            if not work_task.done():
+                await self._give_up_on(work_task, lease)
+            return work_task.result()
         except asyncio.CancelledError:
+            # Awaiting a task passes this coroutine's own cancellation on to
+            # it (worker shutdown); ``asyncio.wait`` does not, so do it here.
+            work_task.cancel()
             lost = heartbeat_task.done() and not heartbeat_task.cancelled()
             lost_error = heartbeat_task.result() if lost else None
             if lost_error is not None and work_task.cancelled():
@@ -590,6 +635,26 @@ class ResearchWorker:
             heartbeat_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat_task
+
+    async def _give_up_on(self, work_task: asyncio.Task[Any], lease: RunLease) -> None:
+        """Cancel a job that passed the time limit and wait for its cleanup."""
+
+        log.warning(
+            "research.worker.job_over_limit",
+            run_id=lease.run_id,
+            worker_id=self.worker_id,
+            attempt=lease.attempt,
+            limit_seconds=self.max_job_seconds,
+        )
+        self.overdue_run_id = lease.run_id
+        work_task.cancel()
+        # ``finally`` blocks get CANCEL_GRACE_SECONDS; a job that ignores its
+        # cancellation is left running on its own, never awaited again.
+        await asyncio.wait({work_task}, timeout=CANCEL_GRACE_SECONDS)
+        if work_task.done() and not work_task.cancelled():
+            self.overdue_run_id = None  # it finished by itself as the limit ran out
+            return
+        raise JobWallClockExceededError(seconds=self.max_job_seconds)
 
     async def _heartbeat_loop(
         self, lease: RunLease, work_task: asyncio.Task[Any]
@@ -798,6 +863,7 @@ async def run_worker(
     worker_id: str,
     poll_interval_seconds: float = 1.0,
     stale_after_seconds: float = 300.0,
+    max_job_seconds: float = DEFAULT_MAX_JOB_SECONDS,
     once: bool = False,
     recovery_interval_seconds: float | None = None,
     heartbeat_interval_seconds: float | None = None,
@@ -811,7 +877,10 @@ async def run_worker(
     ``recovery_interval_seconds`` (default ``stale_after / 2``), so runs
     orphaned by a crashed peer are picked up without restarting a worker.
     Any error in an iteration is logged and retried with exponential backoff;
-    a database hiccup never terminates the worker loop.
+    a database hiccup never terminates the worker loop. A job that passes the
+    time limit is the one way out: :class:`WorkerRestartError` is raised
+    so the process ends and its supervisor (compose: ``restart: unless-stopped``)
+    starts a clean one.
     """
 
     if worker is None:
@@ -826,6 +895,7 @@ async def run_worker(
                 else max(stale_after_seconds / 4, 1.0)
             ),
             maintenance_interval_seconds=maintenance_interval_seconds,
+            max_job_seconds=max_job_seconds,
             kinds=kinds,
         )
     recovery_interval = (
@@ -875,5 +945,7 @@ async def run_worker(
             continue
         if once:
             return
+        if worker.overdue_run_id is not None:
+            raise WorkerRestartError(worker.overdue_run_id)
         if run_id is None:
             await asyncio.sleep(poll_interval_seconds)

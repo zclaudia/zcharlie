@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -128,16 +129,38 @@ async def dividend_context(session: AsyncSession, ticker: str, as_of: date) -> d
         else None
     )
     diff = None
-    if (
-        snapshot is not None
-        and snapshot.yield_ttm is not None
-        and factor.value is not None
-        and bar
-        and snapshot.quote_date == bar.trade_date == as_of
-    ):
-        value = float(snapshot.yield_ttm) - factor.value
-        if abs(value) > 0.003:
-            diff = {"value": value, "points": value * 100, "label": "口径差异"}
+    if snapshot is not None and snapshot.quote_date is not None and snapshot.quote_date <= as_of:
+        # Like for like: the same cash dividends on the platform's own quote
+        # date. A weekly capture is quoted on Friday and read days later, so
+        # comparing it with today's yield mixes a price move into the gap. The
+        # dividends are the ones this page shows, not what a view of that date
+        # would have known: that could predate the capture itself.
+        compared = view
+        if snapshot.quote_date != as_of:
+            compared = replace(
+                view,
+                as_of=snapshot.quote_date,
+                raw_bars=tuple(
+                    bar for bar in view.raw_bars if bar.trade_date <= snapshot.quote_date
+                ),
+            )
+        compared_bar = compared.latest_raw_bar()
+        if (
+            snapshot.yield_ttm is not None
+            and compared_bar is not None
+            and compared_bar.trade_date == snapshot.quote_date
+        ):
+            compared_yield = DEFAULT_REGISTRY.get("dividend_yield_ttm").compute(compared)
+            if compared_yield.value is not None:
+                value = float(snapshot.yield_ttm) - compared_yield.value
+                if abs(value) > 0.003:
+                    diff = {
+                        "value": value,
+                        "points": value * 100,
+                        "label": "口径差异",
+                        "quote_date": snapshot.quote_date.isoformat(),
+                        "cash_value": compared_yield.value,
+                    }
     return {
         "ticker": ticker,
         "as_of": as_of.isoformat(),

@@ -38,6 +38,22 @@ def test_history_uses_real_ex_div_and_never_certifies_empty_or_ambiguous():
     assert capture(rows).covered_years == [2025, 2026]
 
 
+def test_cash_amount_is_rounded_to_the_column_scale():
+    # The platform sends JSON numbers: 0.69 and 2.51 arrive with float noise
+    # (seen in production for 300274.SZ and 600941.SH).
+    rows = [
+        {"ex_div": "2026-01-15", "dps": 0.6900000000000001},
+        {"ex_div": "2026-05-06", "dps": 2.5100000000000002},
+    ]
+    result = capture(rows)
+    assert [event.cash_per_share for event in result.events] == [
+        Decimal("0.69"),
+        Decimal("2.51"),
+    ]
+    # The row as received is still what gets kept with the event.
+    assert result.events[0].details["dps"] == 0.6900000000000001
+
+
 @pytest.mark.asyncio
 async def test_client_partial_error_and_secret_redaction():
     class QuotaError(Exception):

@@ -47,7 +47,10 @@ export function renderDividends(region, data) {
   if (!platform) region.appendChild(el("p", { class: "faint" }, "尚未采到 wmshare 平台快照。"));
   else {
     region.appendChild(facts([["wmshare 平台 TTM 股息率", percent(platform.yield_ttm)], ["wmshare 平台 TTM 派息率", percent(platform.payout_ttm)], ["平台行情日期", text(platform.quote_date)], ["抓取时间", platform.captured_at ? formatDateTime(platform.captured_at) : "未采到"]]));
-    if (data.difference && Math.abs(Number(data.difference.value)) > 0.003) region.appendChild(el("p", { class: "badge warn" }, `口径差异：现金 ${percent(cash.value)}，平台 ${percent(platform.yield_ttm)}（${Number(data.difference.points).toFixed(2)} 个百分点）`));
+    if (data.difference && Math.abs(Number(data.difference.value)) > 0.003) {
+      const day = data.difference.quote_date;
+      region.appendChild(el("p", { class: "badge warn" }, `口径差异${day && day !== data.as_of ? `（${day} 同日比较）` : ""}：现金 ${percent(data.difference.cash_value ?? cash.value)}，平台 ${percent(platform.yield_ttm)}（${Number(data.difference.points).toFixed(2)} 个百分点）`));
+    }
   }
   region.appendChild(el("p", { class: "faint" }, "平台口径，可能与按除权日累计的现金股息不同。"));
   region.appendChild(el("h3", {}, "待确认记录"));

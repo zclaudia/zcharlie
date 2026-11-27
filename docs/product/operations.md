@@ -117,7 +117,7 @@ tools/deploy-remote.sh rollback
 | 财报快照（周） | 周六 09:00 | — | baostock + 东财按期汇总；披露季内加东财现金流量表 |
 | 财报快照（截止日） | 每天 19:00 | 4/30、8/31、10/31 后首个交易日 | 同时检测逾期披露 |
 | 财报事件 `earnings_event` | 周一至周五 19:00 | 1 / 4 / 7 / 10 月的交易日 | 东财业绩预告 + 预约披露时间（目标池 + 观察池 + 候选 + 持仓）每日；主营构成（观察池 + 候选 + 持仓，逐只）每周首个交易日；cron 键 `snapshot.earnings_event_cron`。观察池 / 候选 / 持仓出现新预告或预约日在 3 个交易日内时发 `info` 通知 |
-| 分红快照 | 随周六财报任务 | — | 当年与上一年 |
+| 分红快照 | 随周六财报任务 | — | 当年与上一年；启用后另采启用观察池的 wmshare 分红（见 [wmshare 接入方案](wmshare-dividend-integration.md)） |
 | 周筛选 `screen_run` | 周日 20:00 | — | 生成候选并为最强命中模板起草规则 |
 | 候选过期清理 | 每天 07:00 | — | 默认 14 天过期 |
 | iFinD 核对派发 | 每 30 分钟 | 有到期请求时 | 受预算约束，不足时顺延 |
@@ -150,6 +150,11 @@ tools/deploy-remote.sh rollback
   `ok` / `transient` / `terminal` / `skipped_open`（被熔断拒绝）；熔断器每次打开也记一行
   （`endpoint = circuit`，`duration_ms` 为窗口长度），API 进程据此显示"熔断中，至 …"。
   iFinD 预算台账 `ifind_call_ledger` 不变。
+- **baostock 挂住的调用**：baostock 的会话 socket 自身没有超时，库靠循环读取直到结束符，对端不应答或
+  提前断开都会让线程不返回并占住 I/O 锁（2026-11-14 至 11-22 worker 因此没有领取任务）。现在登录时给
+  会话 socket 加 60 秒超时；超过单次尝试时限的调用会关闭这个 socket，让卡住的线程报错退出
+  （日志 `baostock_socket_abandoned`）；`logout` 等锁最多 10 秒，等不到就跳过
+  （`baostock_logout_skipped`）。两条日志都表示当次采集按可重试失败处理，无需人工操作。
 - **保留 90 天**：`ia admin prune-provider-calls [--days 90]`，建议每月跑一次。
 - **候选页** `/app/candidates`：周日筛选后审阅新候选与规则草稿。
 - **通知**：目前以 Markdown 写入 `DATA_DIR/notifications/`；`action_required` 需要人工处理。
@@ -171,6 +176,7 @@ tools/deploy-remote.sh rollback
 | 规则草稿一直「起草中」 | 设置页未配置 LLM key 或 worker 未运行 | 在设置页填写并测试连接（worker 下个任务生效）；候选页可点「重新起草」 |
 | 回补中断 | 进程退出或网络错误 | 用**相同的 `--as-of`** 重跑同一命令，已完成部分自动跳过 |
 | 运行卡在 running | 进程被杀 | worker 启动与运行中会定期回收超过心跳超时的任务 |
+| 容器 healthy，但一个任务一直 running、后面的任务都不开始 | 某次上游调用挂住、线程不返回；这个任务自己的心跳一直在续租，过期回收不会触发 | 单个任务超过 `--max-job-seconds`（默认 6 小时）会被取消并按重试策略重新排队，worker 随即以非零码退出，由 compose 的 `restart: unless-stopped` 拉起新进程；日志为 `research.worker.job_over_limit` 和 `worker.restart_after_job_over_limit`。要更早发现，在 `docker-compose.override.yml` 的 `worker` 命令里把上限调小（历史上最长的正常任务约 88 分钟） |
 | 启动日志 `config_docs.baseline_drift` warning | 首次导入后又改过基线 YAML（或数据库文档已在页面改过，与文件自然不一致） | 无需处理，数据库是唯一真相、文件被忽略；确实想要文件内容时到对应页面（`/app/data-sources` 或 `/app/industry-groups`）显式「从基线导入」（展示 diff、需填写说明） |
 | 日志 `config_docs.startup_failed`（提示 `ia migrate up`） | 配置文档表还没迁（057 之前先起了新代码） | 跑 `ia migrate up` 后重启进程即可；期间读取回落基线文件，行为与旧版一致 |
 | 「刷新行业目录」后的通知列出未映射代码 | 新申万目录与行业分组映射有缺口（一 / 二级调整） | 到 `/app/industry-groups` 补映射并用「覆盖率检查」验证；已存研究 / 筛选快照的行业分组不变，只有之后的计算用新映射 |

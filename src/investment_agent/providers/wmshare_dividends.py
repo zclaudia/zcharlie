@@ -16,11 +16,18 @@ def _date(value: object) -> date | None:
         return None
 
 
+# ``dps`` arrives as a JSON number, so a plain 0.69 can come back as
+# 0.6900000000000001. dividend_event.cash_per_share_pre_tax keeps 8 decimals;
+# rounding here is what lets an unchanged event equal its stored version
+# instead of being inserted as a new one on every capture.
+_CASH_SCALE = Decimal("0.00000001")
+
+
 def _amount(value: object) -> Decimal | None:
     if value is None or isinstance(value, bool):
         return None
     try:
-        result = Decimal(str(value))
+        result = Decimal(str(value)).quantize(_CASH_SCALE)
         return result if result.is_finite() and result >= 0 else None
     except InvalidOperation:
         return None

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
+import types
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from investment_agent.providers import baostock_reference
 from investment_agent.providers.baostock_reference import (
     BaostockError,
     BaostockReferenceClient,
@@ -505,6 +508,113 @@ async def test_timeout_is_transient() -> None:
             )
     finally:
         release.set()
+
+
+@pytest.mark.parametrize(("attempt_timeout", "expected"), [(180.0, 60.0), (30.0, 30.0)])
+async def test_session_socket_inherits_a_timeout_at_login(
+    attempt_timeout: float, expected: float
+) -> None:
+    previous = socket.getdefaulttimeout()
+    created: list[float | None] = []
+
+    class Sockets(FakeBaostock):
+        def login(self) -> _Status:
+            # Created the way the library does: with no timeout of its own.
+            self.session_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            created.append(self.session_socket.gettimeout())
+            return super().login()
+
+    backend = Sockets()
+    try:
+        await _client(backend, timeout_seconds=attempt_timeout).fetch_constituents(
+            "CSI300", date(2026, 9, 30)
+        )
+        backend.session_socket.close()
+    finally:
+        assert socket.getdefaulttimeout() == previous
+    assert created == [expected]
+
+
+async def test_login_failure_restores_the_socket_default() -> None:
+    previous = socket.getdefaulttimeout()
+
+    class Refused(FakeBaostock):
+        def login(self) -> _Status:
+            raise OSError("connection refused")
+
+    try:
+        with pytest.raises(BaostockTransientError, match="login failed"):
+            await _client(Refused(), max_attempts=1).fetch_constituents(
+                "CSI300", date(2026, 9, 30)
+            )
+    finally:
+        assert socket.getdefaulttimeout() == previous
+
+
+def _read_like_the_library(sock: socket.socket) -> bytes:
+    """The receive loop of ``baostock.util.socketutil.send_msg``."""
+
+    receive = b""
+    while True:
+        receive += sock.recv(8192)
+        if receive[-13:] == b"<![CDATA[]]>\n":
+            return receive
+
+
+@pytest.mark.parametrize("peer", ["stalls", "closes"])
+async def test_timed_out_call_loses_its_socket_and_releases_the_lock(peer: str) -> None:
+    stuck: list[socket.socket] = []
+
+    class Wedged(FakeBaostock):
+        """One session socket in the library's module layout."""
+
+        common = types.SimpleNamespace(context=types.SimpleNamespace(default_socket=None))
+
+        def login(self) -> _Status:
+            session, remote = socket.socketpair()
+            stuck.append(session)
+            if peer == "closes":
+                remote.close()
+            self.common.context.default_socket = session
+            return super().login()
+
+        def query_hs300_stocks(self, date: str = "") -> _ReplayResult:
+            self.calls.append("query_hs300_stocks")
+            _read_like_the_library(self.common.context.default_socket)
+            return super().query_hs300_stocks(date=date)
+
+    backend = Wedged()
+    try:
+        with pytest.raises(BaostockTransientError, match="timed out"):
+            await _client(backend, max_attempts=1, timeout_seconds=0.05).fetch_constituents(
+                "CSI300", date(2026, 9, 30)
+            )
+        # The next call must find a free I/O lock, not one held by the
+        # thread of the call that timed out.
+        assert baostock_reference._IO_LOCK.acquire(timeout=5)
+        baostock_reference._IO_LOCK.release()
+        assert backend.calls[-1] == "logout"
+    finally:
+        for sock in stuck:
+            sock.close()
+    assert stuck[0].fileno() == -1
+
+
+async def test_session_exit_does_not_wait_for_a_stuck_call(monkeypatch) -> None:
+    monkeypatch.setattr(baostock_reference, "_LOGOUT_LOCK_TIMEOUT_SECONDS", 0.05)
+    backend = FakeBaostock()
+    client = _client(backend)
+    async with client.session():
+        # A call that outlived its timeout still holds the I/O lock.
+        assert baostock_reference._IO_LOCK.acquire(timeout=1)
+    try:
+        assert backend.calls == ["login"]
+    finally:
+        baostock_reference._IO_LOCK.release()
+    # The session lock was released, so the next session is not blocked.
+    async with client.session():
+        pass
+    assert backend.calls == ["login", "login", "logout"]
 
 
 async def test_truncated_paging_is_detected() -> None:

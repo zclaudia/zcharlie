@@ -31,7 +31,9 @@ This module is independent from the iFinD research chain on purpose.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
+import socket
 import threading
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -90,8 +92,19 @@ _STOCK_CODE_PREFIXES = ("sh.6", "sz.00", "sz.30", "bj.")
 # ``session()`` block); ``_IO_LOCK`` serializes the individual socket
 # operations, so a thread still running after an asyncio timeout can never
 # interleave with the retry that follows it.
+#
+# A thread that never returns keeps ``_IO_LOCK`` for the life of the process,
+# and with it the only worker (2026-11-14: no job was claimed for 8 days).
+# baostock opens its session socket without a timeout, and reads a response
+# in a loop until a terminator arrives: a stalled peer blocks ``recv``, a
+# closed one makes it return ``b""`` forever. Three guards bound that:
+# the session socket gets ``_SOCKET_TIMEOUT_SECONDS`` at login, a call that
+# outlives its attempt timeout has that socket closed under it, and
+# ``logout`` gives up on the lock after ``_LOGOUT_LOCK_TIMEOUT_SECONDS``.
 _SESSION_LOCK = threading.Lock()
 _IO_LOCK = threading.Lock()
+_SOCKET_TIMEOUT_SECONDS = 60.0
+_LOGOUT_LOCK_TIMEOUT_SECONDS = 10.0
 
 
 # --------------------------------------------------------------------------- #
@@ -321,6 +334,9 @@ class BaostockReferenceClient:
         self._backend = backend
         self._clock = clock
         self._timeout_seconds = timeout_seconds
+        # The socket fails inside its attempt, before the asyncio timeout
+        # leaves the calling thread behind.
+        self._socket_timeout = min(_SOCKET_TIMEOUT_SECONDS, timeout_seconds)
         self._session_depth = 0
         self._pipeline = ProviderCallPipeline(
             provider=PROVIDER,
@@ -350,7 +366,9 @@ class BaostockReferenceClient:
         backend = self._resolve_backend()
         await _acquire_session_lock()
         try:
-            await self._with_retries("login", lambda: _login(backend), relogin=None)
+            await self._with_retries(
+                "login", lambda: _login(backend, self._socket_timeout), relogin=None
+            )
             self._session_depth = 1
             try:
                 yield
@@ -587,16 +605,17 @@ class BaostockReferenceClient:
         ticker_count: int = 0,
     ) -> _RawResult:
         backend = self._resolve_backend()
+        socket_timeout = self._socket_timeout
         if self._session_depth:
             return await self._with_retries(
                 operation,
                 lambda: _locked_query(backend, operation, query),
-                relogin=lambda: _relogin(backend),
+                relogin=lambda: _relogin(backend, socket_timeout),
                 ticker_count=ticker_count,
             )
         return await self._with_retries(
             operation,
-            lambda: _session_query(backend, operation, query),
+            lambda: _session_query(backend, operation, query, socket_timeout),
             relogin=None,
             ticker_count=ticker_count,
         )
@@ -657,6 +676,9 @@ class BaostockReferenceClient:
                 asyncio.to_thread(call), timeout=self._timeout_seconds
             )
         except TimeoutError as exc:
+            # The thread is still inside ``call``; without this it could hold
+            # ``_IO_LOCK`` forever and every later call would time out too.
+            _abandon_session_socket(self._resolve_backend(), operation=operation)
             error: BaostockTransientError = BaostockTransientError(
                 f"baostock {operation} timed out after {self._timeout_seconds}s",
                 provider=PROVIDER,
@@ -685,28 +707,65 @@ async def _acquire_session_lock() -> None:
         raise
 
 
-def _login(backend: BaostockBackend) -> None:
+def _login(
+    backend: BaostockBackend, socket_timeout: float = _SOCKET_TIMEOUT_SECONDS
+) -> None:
     with _IO_LOCK:
+        # The library creates its session socket inside ``login`` with no
+        # timeout of its own; a new socket inherits the process default and
+        # keeps it, so the default only has to hold for this call.
+        previous = socket.getdefaulttimeout()
+        socket.setdefaulttimeout(socket_timeout)
         try:
             status = backend.login()
         except OSError as exc:
             raise BaostockTransientError(
                 f"baostock login failed: {exc}", provider=PROVIDER
             ) from exc
+        finally:
+            socket.setdefaulttimeout(previous)
         _raise_for_code(status.error_code, status.error_msg, operation="login")
 
 
 def _logout_quietly(backend: BaostockBackend) -> None:
-    with _IO_LOCK:
-        try:
-            backend.logout()
-        except Exception as exc:  # logout failure must not mask the result
-            log.warning("baostock_logout_failed", error=str(exc))
+    if not _IO_LOCK.acquire(timeout=_LOGOUT_LOCK_TIMEOUT_SECONDS):
+        # A call that outlived its timeout still holds the lock. Waiting for it
+        # would stall the session exit; the next login opens a new socket anyway.
+        log.warning("baostock_logout_skipped", reason="io lock busy")
+        return
+    try:
+        backend.logout()
+    except Exception as exc:  # logout failure must not mask the result
+        log.warning("baostock_logout_failed", error=str(exc))
+    finally:
+        _IO_LOCK.release()
 
 
-def _relogin(backend: BaostockBackend) -> None:
+def _relogin(
+    backend: BaostockBackend, socket_timeout: float = _SOCKET_TIMEOUT_SECONDS
+) -> None:
     _logout_quietly(backend)
-    _login(backend)
+    _login(backend, socket_timeout)
+
+
+def _abandon_session_socket(backend: BaostockBackend, *, operation: str) -> None:
+    """Close the session socket under a call that outlived its timeout.
+
+    The library keeps it in ``common.context.default_socket``. Closing it makes
+    the stuck read fail on its next ``recv`` (``Bad file descriptor``), which
+    the library reports as its transient receive error, so the thread returns
+    and releases ``_IO_LOCK``. Offline fakes have no such socket.
+    """
+
+    context = getattr(getattr(backend, "common", None), "context", None)
+    sock = getattr(context, "default_socket", None)
+    if sock is None:
+        return
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+    with contextlib.suppress(OSError):
+        sock.close()
+    log.warning("baostock_socket_abandoned", operation=operation)
 
 
 def _locked_query(
@@ -729,11 +788,12 @@ def _session_query(
     backend: BaostockBackend,
     operation: str,
     query: Callable[[BaostockBackend], BaostockResultSet],
+    socket_timeout: float = _SOCKET_TIMEOUT_SECONDS,
 ) -> _RawResult:
     """login -> query -> logout under the process-wide session lock (sync)."""
 
     with _SESSION_LOCK:
-        _login(backend)
+        _login(backend, socket_timeout)
         try:
             return _locked_query(backend, operation, query)
         finally:

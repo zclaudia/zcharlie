@@ -28,7 +28,11 @@ from investment_agent.research.retry_policy import (
     ResearchRetryableError,
     is_transient_error,
 )
-from investment_agent.research.worker import ResearchWorker, run_worker
+from investment_agent.research.worker import (
+    ResearchWorker,
+    WorkerRestartError,
+    run_worker,
+)
 from investment_agent.storage.database import init_engine, session_scope
 from investment_agent.storage.models import (  # noqa: F401
     analysis,
@@ -295,6 +299,122 @@ async def test_stale_worker_success_is_rejected(db_session, tmp_path):
     assert run.worker_id == "other-worker"
 
 
+# --- job time limit -----------------------------------------------------------
+
+
+def _overdue_worker(runner, tmp_path: Path) -> ResearchWorker:
+    return ResearchWorker(
+        settings=_settings(tmp_path),
+        worker_id="w",
+        runner=runner,
+        retry_base_delay_seconds=0,
+        heartbeat_interval_seconds=0.02,
+        max_job_seconds=0.05,
+    )
+
+
+async def _hanging_runner(cancelled: asyncio.Event) -> ResearchChainResult:
+    try:
+        await asyncio.sleep(30)
+    except asyncio.CancelledError:
+        cancelled.set()
+        raise
+    raise AssertionError("runner should have been cancelled")
+
+
+async def test_job_past_the_time_limit_is_retried(db_session, tmp_path):
+    del db_session
+    run_id = await _enqueue("over-limit")
+    cancelled = asyncio.Event()
+
+    async def hanging(**_kwargs: object) -> ResearchChainResult:
+        return await _hanging_runner(cancelled)
+
+    worker = _overdue_worker(hanging, tmp_path)
+    assert await asyncio.wait_for(worker.run_once(), timeout=5) == run_id
+    assert cancelled.is_set()
+    assert worker.overdue_run_id == run_id
+    run = await _get(run_id)
+    # A timeout is transient: the attempt goes back in the queue, not to failed.
+    assert run.status == "queued"
+    assert run.attempt_count == 1
+    assert "JobWallClockExceededError" in (run.error_summary or "")
+
+
+async def test_job_past_the_time_limit_fails_once_attempts_are_spent(db_session, tmp_path):
+    del db_session
+    run_id = await _enqueue("over-limit-final", max_attempts=1)
+
+    async def hanging(**_kwargs: object) -> ResearchChainResult:
+        return await _hanging_runner(asyncio.Event())
+
+    worker = _overdue_worker(hanging, tmp_path)
+    assert await asyncio.wait_for(worker.run_once(), timeout=5) == run_id
+    run = await _get(run_id)
+    assert run.status == "failed"
+    assert "JobWallClockExceededError" in (run.error_summary or "")
+
+
+async def test_job_ignoring_its_cancellation_is_abandoned(
+    db_session, tmp_path, monkeypatch
+):
+    """The worker must get control back even when the job's cleanup never ends."""
+
+    del db_session
+    monkeypatch.setattr(worker_module, "CANCEL_GRACE_SECONDS", 0.05)
+    run_id = await _enqueue("stubborn")
+    released = asyncio.Event()
+    stuck: list[asyncio.Task[None]] = []
+
+    async def stubborn(**_kwargs: object) -> ResearchChainResult:
+        task = asyncio.current_task()
+        assert task is not None
+        stuck.append(task)
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await released.wait()  # a ``finally`` that does not finish in time
+            raise
+        raise AssertionError("runner should have been cancelled")
+
+    worker = _overdue_worker(stubborn, tmp_path)
+    try:
+        assert await asyncio.wait_for(worker.run_once(), timeout=5) == run_id
+        assert worker.overdue_run_id == run_id
+        assert (await _get(run_id)).status == "queued"
+    finally:
+        released.set()
+        await asyncio.gather(*stuck, return_exceptions=True)
+
+
+async def test_cancelling_run_once_stops_the_runner(db_session, tmp_path):
+    """Worker shutdown must still reach the job it is running."""
+
+    del db_session
+    run_id = await _enqueue("shutdown")
+    cancelled = asyncio.Event()
+
+    async def hanging(**_kwargs: object) -> ResearchChainResult:
+        return await _hanging_runner(cancelled)
+
+    worker = ResearchWorker(
+        settings=_settings(tmp_path),
+        worker_id="w",
+        runner=hanging,
+        heartbeat_interval_seconds=0.02,
+    )
+    task = asyncio.create_task(worker.run_once())
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5.0
+    while (await _get(run_id)).status != "running":
+        assert loop.time() < deadline, "run was not claimed"
+        await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancelled.is_set()
+
+
 async def test_watchlist_sync_failure_does_not_escape_run_once(
     db_session, tmp_path, monkeypatch
 ):
@@ -334,6 +454,7 @@ class _ScriptedWorker:
         self.done = done
         self.recoveries = 0
         self.calls = 0
+        self.overdue_run_id: int | None = None
 
     async def recover_stale(self, *, stale_after_seconds: float):
         del stale_after_seconds
@@ -406,6 +527,31 @@ async def test_worker_loop_recovery_failure_is_not_fatal(tmp_path):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert flaky.recoveries >= 2
+
+
+async def test_worker_loop_exits_for_a_restart_after_a_job_passes_the_limit(tmp_path):
+    class Overdue(_ScriptedWorker):
+        async def run_once(self) -> int | None:
+            self.overdue_run_id = 7
+            return 7
+
+    def run(scripted: _ScriptedWorker, *, once: bool) -> None:
+        return asyncio.ensure_future(
+            run_worker(
+                settings=_settings(tmp_path),
+                worker_id="loop",
+                poll_interval_seconds=0.001,
+                recovery_interval_seconds=0,
+                worker=scripted,  # type: ignore[arg-type]
+                once=once,
+            )
+        )
+
+    # A single pass reports the settled run and returns as usual.
+    await asyncio.wait_for(run(Overdue([], asyncio.Event()), once=True), timeout=3)
+    # The long-running loop is not left serving with a job's leftovers in it.
+    with pytest.raises(WorkerRestartError, match="job 7"):
+        await asyncio.wait_for(run(Overdue([], asyncio.Event()), once=False), timeout=3)
 
 
 async def test_worker_recovers_orphans_after_startup(tmp_path):
