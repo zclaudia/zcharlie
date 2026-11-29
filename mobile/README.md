@@ -42,14 +42,12 @@ build/dev 时把 overlay 复制进去。
 
 ## 应用图标
 
-Android 图标沿用 `docs/brand/zcharlie-icon-v2.png` 的蓝底白色 C 形框与三根 K 线，
-logo 相比初版图标缩小 15%，保持居中；普通图标的矢量源为
-`src-tauri/icons/sources/app-icon.svg`。
-`src-tauri/icons/android/` 保存 mdpi 至 xxxhdpi 的普通、圆形、自适应和单色图标；
-自适应前景的矢量版本位于 `src-tauri/icons/sources/android-foreground.svg`，
-已留出安全边距，背景使用品牌蓝 `#2357D9`。
+04B「午夜冰蓝」采用深蓝底色和像素钱包，钱包下沿是对话气泡，两根冰蓝色 K 线构成眼睛。
+普通图标的矢量源为 `src-tauri/icons/sources/app-icon.svg`。Android 自适应和单色图标使用
+`src-tauri/icons/sources/android-foreground.svg`，钱包中央镂空，在系统着色后仍能看到两只眼睛。
 
-更新品牌素材后，在 `mobile/` 执行 `pnpm icons` 重新生成。Android 构建和开发命令
+在 `mobile/` 执行 `pnpm icons` 可重新生成 Android 启动图标及配对页、Web 工作台使用的各尺寸图标。
+Android 构建和开发命令
 会自动将这些资源复制到生成工程，因此删除 `src-tauri/gen/android` 后重建也能保留图标。
 
 Tauri Rust 版本、插件版本和前端依赖以 `src-tauri/Cargo.lock` 与

@@ -135,7 +135,7 @@
   height: 20px;
   border-radius: 50%;
   background: var(--c-accent);
-  color: #fff;
+  color: var(--on-accent);
   display: grid;
   place-items: center;
   font-size: 12px;

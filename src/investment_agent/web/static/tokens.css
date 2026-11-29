@@ -1,16 +1,22 @@
 :root {
+  /* 与 brand/favicon.svg 的 04B 钱包图标同色。 */
+  --brand-midnight: #172545; --brand-blue: #799ef4; --brand-mist: #a6b9ee; --brand-aqua: #b6f1ed;
+
   color-scheme: light;
-  --bg: #f5f6f8; --surface: #ffffff; --surface-2: #fafbfc; --sunken: #f1f3f6; --hover: #f4f6f9;
-  --ink: #0f1726; --ink-2: #4a5466; --ink-3: #626d80; --line: #e6e8ee; --line-2: #d5d9e1;
-  --accent: #2f5be7; --accent-hover: #2449cc; --accent-soft: #edf1fe; --accent-ink: #1f43b4; --on-accent: #ffffff;
+  --bg: #f2f5fb; --surface: #ffffff; --surface-2: #f8faff; --sunken: #edf1f8; --hover: #eaf0fa;
+  --chrome: #f7f9fe;
+  --ink: var(--brand-midnight); --ink-2: #44526b; --ink-3: #596982; --line: #dce4f1; --line-2: #c5d1e5;
+  --accent: #3658ad; --accent-hover: #2b478f; --accent-soft: #e7eefe; --accent-ink: #294685; --on-accent: #ffffff;
+  --aqua-ink: #175d62; --aqua-soft: #e5f5f5; --aqua-line: #b8dedd;
   --warn: #a24b04; --warn-soft: #fff3e3; --warn-line: #f6d3a8; --warn-ink: #a24b04;
   --ai: #7440dc; --ai-soft: #f4effd; --ai-line: #ddd0f8;
   --up: #d0352a; --down: #0e8f55; --flat: #8790a0;
   --amber: #d08a2c;
-  --sh-1: 0 1px 2px rgba(15, 23, 38, 0.05);
-  --sh-2: 0 1px 2px rgba(15, 23, 38, 0.04), 0 4px 12px -4px rgba(15, 23, 38, 0.08);
-  --sh-pop: 0 16px 40px -12px rgba(15, 23, 38, 0.28), 0 2px 8px rgba(15, 23, 38, 0.06);
-  --scrim: rgba(10, 14, 22, 0.4);
+  --sh-1: 0 1px 2px rgba(23, 37, 69, 0.05);
+  --sh-2: 0 1px 2px rgba(23, 37, 69, 0.04), 0 4px 12px -4px rgba(23, 37, 69, 0.08);
+  --sh-pop: 0 16px 40px -12px rgba(23, 37, 69, 0.28), 0 2px 8px rgba(23, 37, 69, 0.06);
+  --scrim: rgba(15, 23, 42, 0.4);
+  --entry-glow: radial-gradient(ellipse at top, var(--aqua-soft), transparent 65%);
   --r-xs: 6px; --r-sm: 8px; --r-md: 12px; --r-lg: 16px; --r-pill: 999px;
   --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px; --sp-6: 32px;
   --fs-xs: 13px; --fs-sm: 14px; --fs-md: 15px; --fs-lg: 16px; --fs-xl: 20px; --fs-num: 24px;
@@ -41,9 +47,11 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
-    --bg: #0d1016; --surface: #151921; --surface-2: #181d26; --sunken: #1c222c; --hover: #1d2430;
-    --ink: #e6e9ef; --ink-2: #aab2c0; --ink-3: #929cad; --line: #262d39; --line-2: #333b49;
-    --accent: #7b9dff; --accent-hover: #97b2ff; --accent-soft: #1c2747; --accent-ink: #a9c0ff; --on-accent: #0d1016;
+    --bg: #0f172a; --surface: #151f35; --surface-2: #1a273f; --sunken: #111b30; --hover: #1e2e4c;
+    --chrome: var(--brand-midnight);
+    --ink: #edf2ff; --ink-2: #bac8e1; --ink-3: #9eafcd; --line: #293957; --line-2: #3b5075;
+    --accent: var(--brand-blue); --accent-hover: var(--brand-mist); --accent-soft: #22375b; --accent-ink: #c2d2ff; --on-accent: var(--brand-midnight);
+    --aqua-ink: var(--brand-aqua); --aqua-soft: #16333e; --aqua-line: #2a5562;
     --warn: #f2a54d; --warn-soft: #33240f; --warn-line: #5a3d17; --warn-ink: #f2a54d;
     --ai: #b294ff; --ai-soft: #261d3d; --ai-line: #3d2f63;
     --up: #ff6b5e; --down: #3ccf8e; --flat: #737d8d; --amber: #e0a050;
@@ -54,9 +62,11 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0d1016; --surface: #151921; --surface-2: #181d26; --sunken: #1c222c; --hover: #1d2430;
-  --ink: #e6e9ef; --ink-2: #aab2c0; --ink-3: #929cad; --line: #262d39; --line-2: #333b49;
-  --accent: #7b9dff; --accent-hover: #97b2ff; --accent-soft: #1c2747; --accent-ink: #a9c0ff; --on-accent: #0d1016;
+  --bg: #0f172a; --surface: #151f35; --surface-2: #1a273f; --sunken: #111b30; --hover: #1e2e4c;
+  --chrome: var(--brand-midnight);
+  --ink: #edf2ff; --ink-2: #bac8e1; --ink-3: #9eafcd; --line: #293957; --line-2: #3b5075;
+  --accent: var(--brand-blue); --accent-hover: var(--brand-mist); --accent-soft: #22375b; --accent-ink: #c2d2ff; --on-accent: var(--brand-midnight);
+  --aqua-ink: var(--brand-aqua); --aqua-soft: #16333e; --aqua-line: #2a5562;
   --warn: #f2a54d; --warn-soft: #33240f; --warn-line: #5a3d17; --warn-ink: #f2a54d;
   --ai: #b294ff; --ai-soft: #261d3d; --ai-line: #3d2f63;
   --up: #ff6b5e; --down: #3ccf8e; --flat: #737d8d; --amber: #e0a050;
